@@ -20,6 +20,7 @@
 #include <linux/fs.h>
 #include <linux/uaccess.h>
 #include <linux/module.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/compat.h>
 /*
@@ -42,51 +43,132 @@
 #define COMPRESSCHED_FE_DEV_NAME  "compressched_fe"
 
 /* ------------------------------------------------------------------ */
+/* Per-fd handle tracking                                              */
+/*                                                                     */
+/* Each open() allocates one of these and stores it in                 */
+/* file->private_data.  Every successful register adds its handle     */
+/* here; every explicit unregister removes it.  release() unregisters */
+/* whatever remains — catching crash-child leaks where the child's    */
+/* fork-inherited fd reference keeps the file alive past the child's  */
+/* death, so the PID-based cleanup in the old code never fired.       */
+/* ------------------------------------------------------------------ */
+
+struct compressched_fe_file_ctx {
+	spinlock_t          lock;
+	compressched_handle handles[MAX_CLIENT];
+	int                 count;
+};
+
+static void fe_ctx_add_handle(struct compressched_fe_file_ctx *ctx,
+			       compressched_handle handle)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->lock, flags);
+	if (ctx->count < MAX_CLIENT)
+		ctx->handles[ctx->count++] = handle;
+	spin_unlock_irqrestore(&ctx->lock, flags);
+}
+
+/*
+ * Remove handle from ctx and return true if it was present.
+ * Called before compressched_unregister() so that a concurrent release()
+ * does not also try to unregister the same handle.
+ */
+static bool fe_ctx_remove_handle(struct compressched_fe_file_ctx *ctx,
+				  compressched_handle handle)
+{
+	unsigned long flags;
+	int i;
+	bool found = false;
+
+	spin_lock_irqsave(&ctx->lock, flags);
+	for (i = 0; i < ctx->count; i++) {
+		if (ctx->handles[i] == handle) {
+			ctx->handles[i] = ctx->handles[--ctx->count];
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&ctx->lock, flags);
+	return found;
+}
+
+/* ------------------------------------------------------------------ */
 /* file_operations                                                     */
 /* ------------------------------------------------------------------ */
 
 static int compressched_fe_open(struct inode *inode, struct file *file)
 {
+	struct compressched_fe_file_ctx *ctx;
+
 	LOG_COMPRESSCHEDFE(LEVEL_DEBUG, "device opened by pid=%d\n", current->pid);
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+
+	spin_lock_init(&ctx->lock);
+	file->private_data = ctx;
 	return 0;
 }
 
 static int compressched_fe_release(struct inode *inode, struct file *file)
 {
-	unsigned int pid = (unsigned int)current->pid;
+	struct compressched_fe_file_ctx *ctx = file->private_data;
 	compressched_handle handles[MAX_CLIENT];
+	unsigned long flags;
 	int count = 0;
 	int i;
 
-	LOG_COMPRESSCHEDFE(LEVEL_DEBUG, "device released by pid=%d\n", current->pid);
+	LOG_COMPRESSCHEDFE(LEVEL_INFO, "device released by pid=%d ctx_count=%d\n",
+			   current->pid, ctx ? ctx->count : -1);
 
-	if (!g_vdevcompressched)
+	if (!ctx)
 		return 0;
 
 	/*
-	 * Collect all handles registered by this pid under the spinlock.
-	 * We must not call compressched_unregister() under the spinlock because
-	 * it calls wait_for_completion() which may sleep.
+	 * Snapshot all tracked handles under the spinlock and clear the ctx.
+	 * compressched_unregister() calls wait_for_completion() which may
+	 * sleep, so it must be called outside the spinlock.
 	 *
-	 * For both the base (upid[0]=pid, target_id=tid) and _ex
-	 * (upid[0]=pid, target_id=tid) registration paths, pid is always
-	 * stored in upid[0].  A slot is in use when its handle != 0.
+	 * This covers handles registered by forked crash-children that
+	 * inherited this fd: their PIDs differ from current->pid, so the
+	 * old PID-based scan missed them entirely.  Because all handles
+	 * registered through this struct file are recorded here regardless
+	 * of which PID made the register call, every orphaned slot is freed.
 	 */
-	spin_lock(&g_vdevcompressched->vq_clientlock);
-	for (i = 0; i < MAX_CLIENT; i++) {
-		if (g_vdevcompressched->client_list[i].handle != 0 &&
-		    g_vdevcompressched->client_list[i].upid[0] == pid)
-			handles[count++] = g_vdevcompressched->client_list[i].handle;
-	}
-	spin_unlock(&g_vdevcompressched->vq_clientlock);
+	spin_lock_irqsave(&ctx->lock, flags);
+	count = ctx->count;
+	for (i = 0; i < count; i++)
+		handles[i] = ctx->handles[i];
+	ctx->count = 0;
+	spin_unlock_irqrestore(&ctx->lock, flags);
 
 	for (i = 0; i < count; i++) {
+		int rc;
 		LOG_COMPRESSCHEDFE(LEVEL_INFO,
 			"fe_release: auto-unregistering handle=0x%x for pid=%d\n",
 			handles[i], current->pid);
-		compressched_unregister(handles[i]);
+		/*
+		 * Use the scan-based unregister variant instead of the normal
+		 * compressched_unregister() which relies on handle_ht.  By the
+		 * time a parent process exits after a full stress test run,
+		 * handle_ht slots for crash-child handles may have been
+		 * overwritten by later hash-colliding registrations, making the
+		 * O(1) lookup return MAX_CLIENT even though the client_list slot
+		 * is still occupied.  The linear scan finds the slot directly by
+		 * value and bypasses the stale handle_ht problem.
+		 */
+		rc = compressched_unregister_by_scan(handles[i]);
+		if (rc)
+			LOG_COMPRESSCHEDFE(LEVEL_ERR,
+				"fe_release: unregister handle=0x%x failed rc=%d\n",
+				handles[i], rc);
 	}
 
+	kfree(ctx);
+	file->private_data = NULL;
 	return 0;
 }
 
@@ -94,6 +176,7 @@ static long compressched_fe_ioctl(struct file *file,
 				   unsigned int cmd,
 				   unsigned long arg)
 {
+	struct compressched_fe_file_ctx *ctx = file->private_data;
 	int ret = 0;
 
 	LOG_COMPRESSCHEDFE(LEVEL_DEBUG, "ioctl cmd=0x%x pid=%d\n", cmd, current->pid);
@@ -135,6 +218,11 @@ static long compressched_fe_ioctl(struct file *file,
 			LOG_COMPRESSCHEDFE(LEVEL_ERR, "copy_to_user failed (REGISTER)\n");
 			return -EFAULT;
 		}
+
+		/* Track this handle against the open fd so release() can clean
+		 * it up even if the registering process crashes. */
+		if (ctx)
+			fe_ctx_add_handle(ctx, (compressched_handle)handle);
 
 		LOG_COMPRESSCHEDFE(LEVEL_INFO,
 				   "register successful handle=0x%x pid=%u tid=%u\n",
@@ -219,6 +307,25 @@ static long compressched_fe_ioctl(struct file *file,
 			LOG_COMPRESSCHEDFE(LEVEL_ERR, "copy_from_user failed (UNREGISTER)\n");
 			return -EFAULT;
 		}
+
+		/*
+		 * Remove from per-fd ctx BEFORE calling compressched_unregister().
+		 *
+		 * compressched_unregister() always calls delete_client_table_entry_by_idx()
+		 * unconditionally — the GVM client_list slot is freed whether or not the
+		 * PVM acknowledges the unregister.  If we only removed the handle from ctx
+		 * on success, a failed PVM response would leave the handle in ctx while
+		 * the GVM slot was already gone.  At fe_release() time,
+		 * compressched_unregister_by_scan() would then find nothing in client_list
+		 * and return -EINVAL without sending any virtio message — permanently
+		 * leaking the PVM IPC connection and its index_table slot (PVM max=64).
+		 *
+		 * Removing from ctx first keeps ctx consistent with client_list: once an
+		 * unregister is in flight the handle is gone from both regardless of the
+		 * PVM outcome.  fe_release() will not re-attempt it.
+		 */
+		if (ctx)
+			fe_ctx_remove_handle(ctx, (compressched_handle)args.handle);
 
 		ret = compressched_unregister((compressched_handle)args.handle);
 		if (ret) {
@@ -309,47 +416,66 @@ static long compressched_fe_ioctl(struct file *file,
 	case COMPRESSCHED_IOCTL_QUERY_LIB:
 	{
 		struct compressched_ioctl_query_args args = {};
-		compressched_platform_query query = {};
+		compressched_platform_query *query;
 		int i, j;
+
+		/*
+		 * compressched_platform_query is too large for the kernel stack
+		 * (struct grew when Phase 2 fields were added).  Heap-allocate it
+		 * to stay within the 2048-byte per-function frame limit.
+		 */
+		query = kmalloc(sizeof(*query), GFP_KERNEL);
+		if (!query)
+			return -ENOMEM;
+		memset(query, 0, sizeof(*query));
 
 		if (copy_from_user(&args, (void __user *)arg, sizeof(args))) {
 			LOG_COMPRESSCHEDFE(LEVEL_ERR, "copy_from_user failed (QUERY)\n");
+			kfree(query);
 			return -EFAULT;
 		}
 
-		ret = compressched_query((compressched_handle)args.handle, &query);
+		ret = compressched_query((compressched_handle)args.handle, query);
 		if (ret) {
 			LOG_COMPRESSCHEDFE(LEVEL_ERR,
 					   "query failed handle=0x%x ret=%d\n",
 					   args.handle, ret);
+			kfree(query);
 			return ret;
 		}
 
 		/*
 		 * Map kernel compressched_platform_query to the UAPI
-		 * compressched_ioctl_platform_query.  The UAPI struct has an
-		 * explicit pad0 after num_resources that the kernel struct
-		 * lacks, so field-by-field assignment is required.
+		 * compressched_ioctl_platform_query.  Field-by-field assignment
+		 * is required because the UAPI struct layout differs from the
+		 * internal struct.  Only copy slots [0..num_resources-1] since
+		 * the service already compacts valid-only entries.
 		 */
-		args.query.num_resources = (__u32)query.num_resources;
-		for (i = 0; i < COMPRESSCHED_FE_MAX_RESOURCES; i++) {
+		args.query.num_resources       = (__u32)query->num_resources;
+		args.query.num_nsp_resources   = (__u32)query->num_nsp_resources;
+		args.query.num_hpass_resources = (__u32)query->num_hpass_resources;
+		for (i = 0; i < (int)query->num_resources && i < COMPRESSCHED_FE_MAX_RESOURCES; i++) {
 			args.query.resource_query[i].domain_id  =
-				(__s32)query.resource_query[i].domain_id;
+				(__s32)query->resource_query[i].domain_id;
 			args.query.resource_query[i].num_queues =
-				(__u32)query.resource_query[i].num_queues;
+				(__u32)query->resource_query[i].num_queues;
+			args.query.resource_query[i].resource_type =
+				(__u32)query->resource_query[i].resource_type;
 			for (j = 0; j < COMPRESSCHED_FE_MAX_QUEUE_PRIORITIES; j++) {
 				args.query.resource_query[i].queue_query[j].priority =
-					(__s32)query.resource_query[i].queue_query[j].priority;
+					(__s32)query->resource_query[i].queue_query[j].priority;
 				args.query.resource_query[i].queue_query[j].queue_type =
-					(__s32)query.resource_query[i].queue_query[j].queue_type;
+					(__s32)query->resource_query[i].queue_query[j].queue_type;
 				args.query.resource_query[i].queue_query[j].request_query.handle =
-					(__u32)query.resource_query[i].queue_query[j].request_query.handle;
+					(__u32)query->resource_query[i].queue_query[j].request_query.handle;
 				args.query.resource_query[i].queue_query[j].request_query.token =
-					(__u32)query.resource_query[i].queue_query[j].request_query.token;
+					(__u32)query->resource_query[i].queue_query[j].request_query.token;
 				args.query.resource_query[i].queue_query[j].request_query.reserved =
-					(__u64)query.resource_query[i].queue_query[j].request_query.reserved;
+					(__u64)query->resource_query[i].queue_query[j].request_query.reserved;
 			}
 		}
+
+		kfree(query);
 
 		if (copy_to_user((void __user *)arg, &args, sizeof(args))) {
 			LOG_COMPRESSCHEDFE(LEVEL_ERR, "copy_to_user failed (QUERY)\n");
@@ -557,24 +683,15 @@ static long compressched_fe_ioctl(struct file *file,
 	case COMPRESSCHED_IOCTL_AVAIL_RES_ACQUIRE:
 	{
 		struct compressched_ioctl_avail_res_acquire_args args = {};
-		compressched_dp_cmd_t   kblob  = {};
-		compressched_dp_param_t kparam = {};
+		compressched_avail_res_param_t kparam = {};
 		compressched_dp_result_t kresult = {};
-		const compressched_dp_param_t *param_ptr = NULL;
+		const compressched_avail_res_param_t *param_ptr = NULL;
 
 		if (copy_from_user(&args, (void __user *)arg, sizeof(args))) {
 			LOG_COMPRESSCHEDFE(LEVEL_ERR,
 				"copy_from_user failed (AVAIL_RES_ACQUIRE)\n");
 			return -EFAULT;
 		}
-
-		/*
-		 * Map the UAPI blob to the kernel compressched_dp_cmd_t.
-		 * Both structs have identical layout (same field order, same
-		 * explicit pad0) so a direct memcpy is safe.
-		 */
-		BUILD_BUG_ON(sizeof(kblob) != sizeof(args.cmd));
-		memcpy(&kblob, &args.cmd, sizeof(kblob));
 
 		if (args.has_param) {
 			BUILD_BUG_ON(sizeof(kparam) != sizeof(args.param));
@@ -583,12 +700,12 @@ static long compressched_fe_ioctl(struct file *file,
 		}
 
 		ret = compressched_avail_res_acquire(
-				(compressched_handle)args.cmd.handle,
-				&kblob, param_ptr, &kresult);
+				(compressched_handle)args.handle,
+				param_ptr, &kresult);
 		if (ret) {
 			LOG_COMPRESSCHEDFE(LEVEL_ERR,
 				"avail_res_acquire failed handle=0x%x ret=%d\n",
-				args.cmd.handle, ret);
+				args.handle, ret);
 			return ret;
 		}
 
@@ -605,7 +722,7 @@ static long compressched_fe_ioctl(struct file *file,
 		LOG_COMPRESSCHEDFE(LEVEL_INFO,
 			"avail_res_acquire successful handle=0x%x "
 			"token=0x%x count=%u\n",
-			args.cmd.handle, args.result.token,
+			args.handle, args.result.token,
 			args.result.available_count);
 		break;
 	}
@@ -614,7 +731,6 @@ static long compressched_fe_ioctl(struct file *file,
 	case COMPRESSCHED_IOCTL_AVAIL_RES_RELEASE:
 	{
 		struct compressched_ioctl_avail_res_release_args args;
-		compressched_dp_cmd_t kblob = {};
 
 		if (copy_from_user(&args, (void __user *)arg, sizeof(args))) {
 			LOG_COMPRESSCHEDFE(LEVEL_ERR,
@@ -622,25 +738,21 @@ static long compressched_fe_ioctl(struct file *file,
 			return -EFAULT;
 		}
 
-		BUILD_BUG_ON(sizeof(kblob) != sizeof(args.cmd));
-		memcpy(&kblob, &args.cmd, sizeof(kblob));
-
 		ret = compressched_avail_res_release(
-				(compressched_handle)args.cmd.handle,
-				&kblob,
+				(compressched_handle)args.handle,
 				(__u32)args.token);
 		if (ret) {
 			LOG_COMPRESSCHEDFE(LEVEL_ERR,
 				"avail_res_release failed handle=0x%x "
 				"token=0x%x ret=%d\n",
-				args.cmd.handle, args.token, ret);
+				args.handle, args.token, ret);
 			return ret;
 		}
 
 		/* No output fields — copy_to_user not needed for RELEASE */
 		LOG_COMPRESSCHEDFE(LEVEL_INFO,
 			"avail_res_release successful handle=0x%x token=0x%x\n",
-			args.cmd.handle, args.token);
+			args.handle, args.token);
 		break;
 	}
 
