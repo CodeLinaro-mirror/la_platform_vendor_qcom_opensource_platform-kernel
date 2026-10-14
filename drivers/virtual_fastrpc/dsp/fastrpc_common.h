@@ -35,7 +35,7 @@
 #define NUM_LEGACY_ID_MAX		5 /* adsp, mdsp, slpi, cdsp, cdsp1 */
 #define FASTRPC_DEV_MAX		    7 /* Maximum number of devices for Gen5 Nord as of now */
 #define FASTRPC_MAX_SESSIONS		14
-#define FASTRPC_MAX_SESSIONS_PER_PROCESS	4
+#define FASTRPC_MAX_SESSIONS_PER_PROCESS	8
 
 /* Check if given session id is valid */
 #define IS_VALID_SESSION_ID(sess) (sess < FASTRPC_MAX_SESSIONS_PER_PROCESS)
