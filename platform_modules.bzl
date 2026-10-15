@@ -188,10 +188,13 @@ register_platform_kernel_module(
         "fastrpc_mem.c",
         "fastrpc_vq.c",
         "fastrpc_sysfs.c",
+        "fastrpc_scheduler.c",
         "fastrpc_common.h",
         "fastrpc_mem.h",
         "fastrpc_core.h",
         "fastrpc_vq.h",
+        "fastrpc_scheduler.h",
+        "fastrpc.h",
     ],
     config_srcs = {
         "CONFIG_HYBRID_FASTRPC_COMPRESSCHED": [

@@ -193,6 +193,17 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	spin_lock_init(&data->lock);
 	idr_init(&data->ctx_idr);
 	ida_init(&data->tgid_frpc_ida);
+
+	/* Initialise the NPU workinfo semaphore for all domain types so that
+	 * fastrpc_rpmsg_remove() can call up() unconditionally without risking
+	 * undefined behaviour on non-NSP channels.
+	 */
+	sema_init(&data->npu_workinfo_sem, 0);
+	atomic_set(&data->npu_workinfo_notif_seq, 0);
+
+	err = fastrpc_scheduler_init(&data->scheduler, domain);
+	if (err)
+		goto free_data;
 	data->domain_id = domain->id;
 	data->domain_type = domain->type;
 	data->max_sess_per_proc = FASTRPC_MAX_SESSIONS_PER_PROCESS;
@@ -228,6 +239,8 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	return 0;
 bail:
 	fastrpc_remove_device_nodes(data);
+	fastrpc_scheduler_deinit(&data->scheduler);
+free_data:
 	kfree(data);
 
 	return err;
@@ -238,6 +251,8 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
 	struct fastrpc_domain *domain = cctx->domain;
 	struct fastrpc_user *user;
+	struct npu_app_prio_table *prio_tbl;
+	struct npu_workinfo_node *node, *next;
 	unsigned long flags;
 
 	RPC_INFO("started\n");
@@ -248,6 +263,12 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	spin_lock_irqsave(&cctx->lock, flags);
 	atomic_set(&cctx->teardown, 1);
 	domain->status = DSP_STATUS_DOWN;
+	spin_unlock_irqrestore(&cctx->lock, flags);
+
+	fastrpc_scheduler_abort_all(&cctx->scheduler);
+	up(&cctx->npu_workinfo_sem);
+
+	spin_lock_irqsave(&cctx->lock, flags);
 	domain->cctx = NULL;
 	list_for_each_entry(user, &cctx->users, user) {
 		fastrpc_queue_pd_status(user, cctx->domain_id, FASTRPC_DSP_SSR,
@@ -256,8 +277,40 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	}
 	spin_unlock_irqrestore(&cctx->lock, flags);
 	fastrpc_remove_device_nodes(cctx);
+	fastrpc_scheduler_deinit(&cctx->scheduler);
 
 	RPC_INFO("closing rpmsg channel for %s", cctx->domain->name);
+
+	spin_lock_irqsave(&cctx->lock, flags);
+	prio_tbl = cctx->npu_app_prio;
+	cctx->npu_app_prio = NULL;
+	spin_unlock_irqrestore(&cctx->lock, flags);
+	if (prio_tbl) {
+		kfree(prio_tbl->entries);
+		kfree(prio_tbl);
+	}
+
+	/* Drain and destroy NPU workinfo notification queue */
+
+	/* Detach the entire queue under cctx->lock so no producer
+	 * can enqueue while we are draining.
+	 */
+	spin_lock_irqsave(&cctx->lock, flags);
+	node = cctx->npu_workinfo_head;
+	cctx->npu_workinfo_head = NULL;
+	cctx->npu_workinfo_tail = NULL;
+	cctx->npu_workinfo_queue_len = 0;
+	atomic_set(&cctx->npu_workinfo_notif_seq, 0);
+	spin_unlock_irqrestore(&cctx->lock, flags);
+
+	/* Free every remaining node and its dynamically allocated fields. */
+	while (node) {
+		next = node->next;
+		kfree((void *)(uintptr_t)node->info.group_id);
+		kfree((void *)(uintptr_t)node->info.debug_feature_id);
+		kfree(node);
+		node = next;
+	}
 	cctx->rpdev = NULL;
 	cctx->domain = NULL;
 

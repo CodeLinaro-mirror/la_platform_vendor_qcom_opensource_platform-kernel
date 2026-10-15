@@ -1,7 +1,8 @@
-/* SPDX-License-Identifier: GPL-2.0-only
- *
+// SPDX-License-Identifier: GPL-2.0
+/* Copyright (c) 2011-2018, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2018, Linaro Limited
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
- */
+ */ 
 
 #ifndef __FASTRPC_COMMON_H__
 #define __FASTRPC_COMMON_H__
@@ -23,6 +24,7 @@
 #include <linux/kref.h>
 #include <linux/workqueue.h>
 #include "fastrpc.h"
+#include "fastrpc_scheduler.h"
 #if IS_ENABLED(CONFIG_HYBRID_FASTRPC_RSM)
 #include "virtio_compressched_client.h"
 #endif
@@ -144,6 +146,40 @@
 #define DSP_STATUS_DOWN false
 
 /*
+ * The kernel checks version before copying from userspace;
+ * if the version is different from this then ioctl will be rejected.
+ */
+#define NPU_APP_PRIO_CONFIG_VERSION 0
+
+/* Maximum number of entries in the per-channel NPU workinfo queue; events
+ * beyond this limit are dropped to prevent unbounded memory growth if the
+ * HAL consumer falls behind. */
+#define NPU_WORKINFO_QUEUE_MAX     1024
+/* Maximum byte length accepted for group_id and debug_feature_id in a workinfo
+ * event.  Enforced before copy_to_user to prevent an out-of-bounds kernel read
+ * if the DSP provides a malformed (oversized) length value. */
+#define NPU_MAX_WORKINFO_FIELD_LEN 256
+
+/* Maximum number of per-UID priority entries the kernel table can hold */
+#define NPU_MAX_APP_PRIO_ENTRIES 1024
+
+/* Lowest possible scheduling priority */
+#define NPU_MIN_PRIORITY 0
+
+/* Highest possible scheduling priority */
+#define NPU_MAX_PRIORITY 1000
+
+/*
+ * On Android, PIDs are assigned sequentially. Typically, init-spawned
+ * platform services are assigned the lower values and 3rd-party apps
+ * that launch later are assigned higher values. This check does not
+ * guarantee 3rd-party apps from configuring app priorities in the NPU
+ * scheduler but will prevent most 3rd-party apps from doing so, until
+ * a clean check is implemented.
+ */
+#define THIRD_PARTY_APP_PID 10000
+
+/*
  * Generates a physical ID for a DSP (Digital Signal Processor) device.
  *
  * The resulting physical ID is a composite value consisting of:
@@ -193,6 +229,12 @@ enum fastrpc_rsm_node_type {
     FASTRPC_RSM_SIGNAL_CORE = 0,
     FASTRPC_RSM_MULTI_CORE,
     FASTRPC_RSM_TYPE_NUM
+};
+
+enum fastrpc_internal_attributes {
+	HANDLE_PRIORITY_SUPPORT = 13,
+	DMA_HANDLE_REVERSE_RPC_CAP = 129,
+	ROOTPD_RPC_HEAP_SUPPORT = 132,
 };
 
 struct fastrpc_internal_dspsignal {
@@ -252,6 +294,31 @@ struct fastrpc_notif_queue {
 	wait_queue_head_t notif_wait_queue;
 	/* IRQ safe spin lock for protecting notif queue */
 	spinlock_t nqlock;
+};
+
+struct fastrpc_npu_app_prio_config {
+	/* Android UID of the application this config applies to */
+	u32 uid;
+	/* Scheduling priority value; higher means more preferred */
+	u32 priority;
+	/* True if this UID is granted direct DSP access, bypassing arbitration */
+	u32 has_direct_access;
+	/* True if this UID may attribute work to other UIDs for priority purposes */
+	u32 can_attribute_other_uid;
+	/* Reserved for future use; must be zero */
+	u32 reserved[8];
+};
+
+struct npu_app_prio_table {
+	/* Number of valid entries in @entries */
+	u32 num_entries;
+	/*
+	 * Kernel buffer holding the per-UID priority configs.
+	 * NULL until the first FASTRPC_IOCTL_NPU_PRIORITY_WORKINFO call.
+	 * Replaced atomically under cctx->lock on every update;
+	 * the old pointer is freed after the lock is released.
+	 */
+	struct fastrpc_npu_app_prio_config *entries;
 };
 
 struct fastrpc_msg {
@@ -330,6 +397,12 @@ struct fastrpc_invoke_ctx {
 	struct fastrpc_perf *perf;
 };
 
+/* Node in the per-channel NPU workinfo FIFO queue */
+struct npu_workinfo_node {
+	struct npu_workinfo_node *next;
+	struct npu_work_info      info;
+};
+
 struct fastrpc_domain;
 
 /*
@@ -378,6 +451,23 @@ struct fastrpc_channel_ctx {
 	atomic_t teardown;
 	u64 jobid;
 	atomic_t invoke_cnt;
+
+	/* Per-channel NPU workinfo FIFO queue */
+	struct npu_workinfo_node *npu_workinfo_head;
+	struct npu_workinfo_node *npu_workinfo_tail;
+	struct semaphore          npu_workinfo_sem;
+	/* Number of nodes currently in the NPU workinfo queue */
+	u32                       npu_workinfo_queue_len;
+	/*
+	 * Per-notification sequence counter for struct npu_work_info.id.
+	 * Incremented once per event actually dequeued for delivery to the
+	 * HAL in fastrpc_npu_workinfo_drain_queue()
+	 */
+	atomic_t                  npu_workinfo_notif_seq;
+	/* Per-channel job scheduler */
+	struct fastrpc_scheduler scheduler;
+	/* NPU application priority table */
+	struct npu_app_prio_table *npu_app_prio;
 };
 
 /*
@@ -474,6 +564,8 @@ struct fastrpc_user {
 #endif
 	int tgid;
 	int tgid_frpc;
+	/* UID of process offloading to dsp */
+	uid_t uid;
 	u32 pd_type;
 	int upid;
 	int cid;
@@ -498,6 +590,8 @@ struct fastrpc_user {
 	bool set_session_info;
 	enum fastrpc_process_state state;
 
+	/* All scheduler works owned by this user, protected by sched->lock */
+	struct list_head sched_works;
 	struct kref refcount;
 	struct work_struct put_work;
 };
@@ -766,5 +860,7 @@ void fastrpc_sysfs_deregister_kset(void);
 
 int fastrpc_file_get(struct fastrpc_user *fl);
 void fastrpc_file_put(struct fastrpc_user *fl, bool worker);
+int fastrpc_npu_post_workinfo(struct fastrpc_channel_ctx *cctx,
+	struct npu_work_info *info);
 
 #endif /*__FASTRPC_COMMON_H__*/

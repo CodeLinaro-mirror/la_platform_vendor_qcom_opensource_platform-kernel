@@ -10,6 +10,7 @@ hfastrpc-objs := dsp/virtio_fastrpc.o \
 		 dsp/fastrpc_ioctl.o \
 		 dsp/fastrpc_mem.o \
 		 dsp/fastrpc_vq.o \
-		 dsp/fastrpc_sysfs.o
+		 dsp/fastrpc_sysfs.o \
+		 dsp/fastrpc_scheduler.o
 
 obj-$(CONFIG_HYBRID_FASTRPC) += hfastrpc.o
