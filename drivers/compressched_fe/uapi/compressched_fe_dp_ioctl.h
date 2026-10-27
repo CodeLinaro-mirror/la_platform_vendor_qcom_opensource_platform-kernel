@@ -43,107 +43,61 @@
 
 /** Maximum number of NSP DP group resources.
  *  Mirrors NUM_NSP_DP_GROUP_RESOURCE_MAX in compressched_client_dp_min.h. */
-#define COMPRESSCHED_FE_DP_MAX_DOMAIN_IDS   4U
+#define COMPRESSCHED_FE_DP_MAX_DOMAIN_IDS   64U
 
 /** Trailing reserved[] size in every DP struct.
  *  Mirrors COMPRESSCHED_RESERVED_BYTES_DP in compressched_client_dp_min.h. */
 #define COMPRESSCHED_FE_DP_RESERVED_BYTES   128U
 
-/** Maximum job name length (mirrors MAX_JOB_NAME_SIZE in compressched_client.h). */
-#define COMPRESSCHED_FE_DP_MAX_JOB_NAME_LEN 64U
-
 /* ------------------------------------------------------------------ */
-/* Resource family (mirrors compressched_avail_res_family)             */
-/* ------------------------------------------------------------------ */
-#define COMPRESSCHED_FE_DP_FAMILY_NSP   0
-#define COMPRESSCHED_FE_DP_FAMILY_HPASS 1
-
-/* ------------------------------------------------------------------ */
-/* Candidate-pool selection (mirrors compressched_avail_res_selection) */
-/* ------------------------------------------------------------------ */
-#define COMPRESSCHED_FE_DP_SELECT_ANY  0
-#define COMPRESSCHED_FE_DP_SELECT_LIST 1
-
-/* ------------------------------------------------------------------ */
-/* DP command blob                                                      */
+/* Acquire parameters                                                   */
 /*                                                                      */
-/* Flat, fixed-width representation of                                  */
-/* compressched_acquire_available_resource_cmd (compressched_client.h). */
+/* Flat, fixed-width representation of compressched_avail_res_param_t  */
+/* (compressched_client_dp_min.h).                                      */
 /*                                                                      */
-/* Layout discipline: the base struct has an IMPLICIT 4-byte alignment  */
-/* gap between resource_count (offset 20) and duration_us (offset 24). */
-/* That gap is made EXPLICIT here as pad0 so the layout is unambiguous  */
-/* on all architectures and the struct can be used directly in ioctl    */
-/* copy_from/to_user without any field-by-field mapping.                */
-/*                                                                      */
-/* sizeof(struct compressched_ioctl_dp_cmd) MUST equal 248.             */
+/* Layout:                                                              */
+/*   offset   0: priority              (__s32, 4 bytes)                 */
+/*   offset   4: pad0                  (4 bytes, 8-byte align timeout)  */
+/*   offset   8: timeout_us            (__s64, 8 bytes)                 */
+/*   offset  16: requested_domain_id[] (__u32 × 64 = 256 bytes)        */
+/*   offset 272: resource_count_mask   (__u64, 8 bytes)                 */
+/*   offset 280: reserved[128]                                          */
+/*   sizeof: 408                                                        */
 /* ------------------------------------------------------------------ */
 
 /**
- * struct compressched_ioctl_dp_cmd - DP acquire command blob
- * @handle:              [in] optional client handle (takes precedence over
- *                            the API handle argument if valid)
+ * struct compressched_ioctl_dp_param - DP acquire parameters
  * @priority:            [in] compressched_queue_priority enum value
- * @select_mode:         [in] compressched_select_mode enum value
- *                            (NSP_SELECT_ANY=0, NSP_SELECT_LIST=1,
- *                             HPASS_SELECT_ANY=2, HPASS_SELECT_LIST=3)
- * @strict_mode:         [in] compressched_strict_mode enum value
- *                            (LESS_THAN_EQUAL_COUNT=0, EXACTLY_COUNT=1)
- * @resource_count:      [in] whole base resources requested (0 = default 1)
- * @pad0:                explicit padding — mirrors the implicit 4-byte gap
- *                       between resource_count (offset 20) and duration_us
- *                       (offset 24) in the base struct; MUST be zero
- * @duration_us:         [in] hold-duration watchdog in microseconds
- *                            (0 = watchdog disabled)
+ * @pad0:                explicit padding to 8-byte-align timeout_us
  * @timeout_us:          [in] acquire-wait timeout in microseconds
  *                            (0 = return immediately if nothing free)
- * @job_name:            [in] null-terminated job name for RSM job table lookup
- * @requested_domain_id: [in] candidate domain LIST for *_SELECT_LIST modes
- * @reserved:            must be zero; forward-compatible growth
- */
-struct compressched_ioctl_dp_cmd {
-	__u32 handle;                                          /* offset   0 */
-	__s32 priority;                                        /* offset   4 */
-	__s32 select_mode;                                     /* offset   8 */
-	__s32 strict_mode;                                     /* offset  12 */
-	__u32 resource_count;                                  /* offset  16 */
-	__u32 pad0;   /* explicit pad — mirrors implicit gap   offset  20 */
-	__s64 duration_us;                                     /* offset  24 */
-	__s64 timeout_us;                                      /* offset  32 */
-	char  job_name[COMPRESSCHED_FE_DP_MAX_JOB_NAME_LEN];  /* offset  40 */
-	__s32 requested_domain_id[COMPRESSCHED_FE_DP_MAX_DOMAIN_IDS]; /* offset 104 */
-	__u8  reserved[COMPRESSCHED_FE_DP_RESERVED_BYTES];    /* offset 120 */
-};                                                         /* total: 248 */
-
-/* ------------------------------------------------------------------ */
-/* Override parameters                                                  */
-/*                                                                      */
-/* Flat, fixed-width representation of compressched_avail_res_param_t. */
-/* sizeof(struct compressched_ioctl_dp_param) MUST equal 156.          */
-/* ------------------------------------------------------------------ */
-
-/**
- * struct compressched_ioctl_dp_param - optional DP acquire override
- * @family:              [in] COMPRESSCHED_FE_DP_FAMILY_NSP or _HPASS
- * @selection:           [in] COMPRESSCHED_FE_DP_SELECT_ANY or _LIST
- * @resource_count:      [in] whole base resources requested (0 = default 1)
- * @requested_domain_id: [in] candidate domain LIST for SELECT_LIST modes;
- *                            ignored for SELECT_ANY; zero-terminated
+ * @requested_domain_id: [in] candidate domain list; zero-terminated list for
+ *                            specific domains, or all-zero for any domain
+ * @resource_count_mask: [in] bitmap of acceptable core counts
+ *                            (COMPRESSCHED_CORE_COUNT_MASK(n) = 1ULL << (n-1))
  * @reserved:            must be zero; forward-compatible growth
  */
 struct compressched_ioctl_dp_param {
-	__s32 family;                                                  /* offset  0 */
-	__s32 selection;                                               /* offset  4 */
-	__u32 resource_count;                                          /* offset  8 */
-	__s32 requested_domain_id[COMPRESSCHED_FE_DP_MAX_DOMAIN_IDS]; /* offset 12 */
-	__u8  reserved[COMPRESSCHED_FE_DP_RESERVED_BYTES];            /* offset 28 */
-};                                                                 /* total: 156 */
+	__s32 priority;                                                /* offset   0 */
+	__u32 pad0;                                                    /* offset   4 */
+	__s64 timeout_us;                                              /* offset   8 */
+	__u32 requested_domain_id[COMPRESSCHED_FE_DP_MAX_DOMAIN_IDS]; /* offset  16 */
+	__u64 resource_count_mask;                                     /* offset 272 */
+	__u8  reserved[COMPRESSCHED_FE_DP_RESERVED_BYTES];            /* offset 280 */
+};                                                                 /* total: 408 */
 
 /* ------------------------------------------------------------------ */
 /* Acquire result                                                       */
 /*                                                                      */
 /* Flat, fixed-width representation of compressched_avail_res_result_t.*/
-/* sizeof(struct compressched_ioctl_dp_result) MUST equal 152.         */
+/*                                                                      */
+/* Layout:                                                              */
+/*   offset   0: token                 (__u32, 4 bytes)                 */
+/*   offset   4: available_count       (__u32, 4 bytes)                 */
+/*   offset   8: available_domain_id[] (__u32 × 64 = 256 bytes)        */
+/*   offset 264: granted_duration_us   (__u64, 8 bytes)                 */
+/*   offset 272: reserved[128]                                          */
+/*   sizeof: 400                                                        */
 /* ------------------------------------------------------------------ */
 
 /**
@@ -152,14 +106,17 @@ struct compressched_ioctl_dp_param {
  * @available_count:     [out] number of base resources actually reserved
  * @available_domain_id: [out] logical domain IDs of the reserved resources;
  *                             first available_count entries are valid
+ * @granted_duration_us: [out] server-granted hold-duration window in
+ *                             microseconds; 0 = watchdog disabled
  * @reserved:            reserved; forward-compatible growth
  */
 struct compressched_ioctl_dp_result {
-	__u32 token;                                                   /* offset  0 */
-	__u32 available_count;                                         /* offset  4 */
-	__s32 available_domain_id[COMPRESSCHED_FE_DP_MAX_DOMAIN_IDS]; /* offset  8 */
-	__u8  reserved[COMPRESSCHED_FE_DP_RESERVED_BYTES];            /* offset 24 */
-};                                                                 /* total: 152 */
+	__u32 token;                                                   /* offset   0 */
+	__u32 available_count;                                         /* offset   4 */
+	__u32 available_domain_id[COMPRESSCHED_FE_DP_MAX_DOMAIN_IDS]; /* offset   8 */
+	__u64 granted_duration_us;                                     /* offset 264 */
+	__u8  reserved[COMPRESSCHED_FE_DP_RESERVED_BYTES];            /* offset 272 */
+};                                                                 /* total: 400 */
 
 /* ------------------------------------------------------------------ */
 /* ioctl argument structures                                           */
@@ -169,35 +126,35 @@ struct compressched_ioctl_dp_result {
  * struct compressched_ioctl_avail_res_acquire_args
  *   - COMPRESSCHED_IOCTL_AVAIL_RES_ACQUIRE
  *
- * @cmd:       [in]  DP acquire command blob (see struct compressched_ioctl_dp_cmd).
- *                   The client handle embedded in cmd.handle is used by the PVM.
- * @param:     [in]  Optional override parameters.  Ignored when has_param == 0.
- * @has_param: [in]  1 = param is valid and should be applied; 0 = use blob's
- *                   own fields (param is ignored).
+ * @handle:    [in]  registered client handle
+ * @pad0:      explicit padding to 8-byte-align param
+ * @param:     [in]  DP acquire parameters
+ * @has_param: [in]  1 = param is valid and should be applied;
+ *                   0 = use service defaults (param is ignored)
  * @pad:       explicit padding to 4-byte boundary; must be zero
- * @result:    [out] filled on success with token, available_count, and
- *                   available_domain_id[].
+ * @result:    [out] filled on success with token, available_count,
+ *                   available_domain_id[], and granted_duration_us
  */
 struct compressched_ioctl_avail_res_acquire_args {
-	struct compressched_ioctl_dp_cmd    cmd;       /* [in]  248 bytes */
-	struct compressched_ioctl_dp_param  param;     /* [in]  156 bytes */
+	__u32                               handle;    /* [in]    4 bytes */
+	__u32                               pad0;      /*         4 bytes */
+	struct compressched_ioctl_dp_param  param;     /* [in]  408 bytes */
 	__u8                                has_param; /* [in]    1 byte  */
 	__u8                                pad[3];    /*         3 bytes */
-	struct compressched_ioctl_dp_result result;    /* [out] 152 bytes */
-};                                                 /* total: 560 bytes */
+	struct compressched_ioctl_dp_result result;    /* [out] 400 bytes */
+};                                                 /* total: 820 bytes */
 
 /**
  * struct compressched_ioctl_avail_res_release_args
  *   - COMPRESSCHED_IOCTL_AVAIL_RES_RELEASE
  *
- * @cmd:   [in] DP command blob; used ONLY to extract the client handle.
- *              The same blob that was passed to the matching acquire call.
- * @token: [in] reservation token from the prior acquire result.
+ * @handle: [in] registered client handle (same as used for matching acquire)
+ * @token:  [in] reservation token from the prior acquire result
  */
 struct compressched_ioctl_avail_res_release_args {
-	struct compressched_ioctl_dp_cmd cmd;   /* [in] 248 bytes */
-	__u32                            token; /* [in]   4 bytes */
-};                                          /* total: 252 bytes */
+	__u32 handle; /* [in] 4 bytes */
+	__u32 token;  /* [in] 4 bytes */
+};                /* total: 8 bytes */
 
 /* ------------------------------------------------------------------ */
 /* ioctl command numbers                                               */

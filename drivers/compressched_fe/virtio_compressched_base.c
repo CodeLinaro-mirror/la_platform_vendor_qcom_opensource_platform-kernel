@@ -130,10 +130,39 @@ static void virtio_compressched_recv_cb(struct virtqueue *vq_rx)
             continue;
         }
 
-        memcpy(&g_vdevcompressched->client_list[buf->msg_id].rxbuf,buf,sizeof(struct virtio_compressched_rxbuf));
-        dev_info(&vq_rx->vdev->dev, "COMPRESSCHED Rx: Received rxbuf for msgid %d!!\n",buf->msg_id);
-        /* Unblock the client that is waiting */
-        complete(&g_vdevcompressched->client_list[buf->msg_id].work);
+        /*
+         * Route the response to the correct completion:
+         *   - AVAIL_RES_ACQUIRE responses go to acq_rxbuf / acq_work so a
+         *     concurrent release (which resets 'work') cannot orphan the
+         *     blocking DP acquirer.
+         *   - ACQUIRE / ACQUIRE_LIB responses go to legacy_acq_rxbuf /
+         *     legacy_acq_work for the same reason (Scenario 19: helper thread
+         *     calls release while main thread blocks on a legacy acquire).
+         *   - All other responses use the regular rxbuf / work path.
+         */
+        if (buf->cmd == COMPRESSCHED_AVAIL_RES_ACQUIRE_LIB) {
+            memcpy(&g_vdevcompressched->client_list[buf->msg_id].acq_rxbuf,
+                   buf, sizeof(struct virtio_compressched_rxbuf));
+            dev_info(&vq_rx->vdev->dev,
+                     "COMPRESSCHED Rx: Received rxbuf for msgid %d!! (acq)\n",
+                     buf->msg_id);
+            complete(&g_vdevcompressched->client_list[buf->msg_id].acq_work);
+        } else if (buf->cmd == COMPRESSCHED_ACQUIRE ||
+                   buf->cmd == COMPRESSCHED_ACQUIRE_LIB) {
+            memcpy(&g_vdevcompressched->client_list[buf->msg_id].legacy_acq_rxbuf,
+                   buf, sizeof(struct virtio_compressched_rxbuf));
+            dev_info(&vq_rx->vdev->dev,
+                     "COMPRESSCHED Rx: Received rxbuf for msgid %d!! (legacy_acq)\n",
+                     buf->msg_id);
+            complete(&g_vdevcompressched->client_list[buf->msg_id].legacy_acq_work);
+        } else {
+            memcpy(&g_vdevcompressched->client_list[buf->msg_id].rxbuf,
+                   buf, sizeof(struct virtio_compressched_rxbuf));
+            dev_info(&vq_rx->vdev->dev,
+                     "COMPRESSCHED Rx: Received rxbuf for msgid %d!!\n",
+                     buf->msg_id);
+            complete(&g_vdevcompressched->client_list[buf->msg_id].work);
+        }
         rxbuf_emplace(buf);
     }
 }
@@ -250,6 +279,9 @@ static void init_client_upid(struct virtio_compressched_dev *vdev_compressched)
   for(int i = 0; i < MAX_CLIENT; i++)
   {
     memset(vdev_compressched->client_list[i].upid, 0xFF, MAX_NUM_OF_NSP * sizeof(unsigned int));
+    init_completion(&vdev_compressched->client_list[i].work);
+    init_completion(&vdev_compressched->client_list[i].acq_work);
+    init_completion(&vdev_compressched->client_list[i].legacy_acq_work);
   }
 }
 

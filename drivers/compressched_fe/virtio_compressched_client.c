@@ -4,6 +4,27 @@
 */
 #include "virtio_compressched_base.h"
 
+/*
+ * COMPRESSCHED_FE_IPC_TIMEOUT_MS — kernel-side watchdog for all synchronous
+ * GVM→PVM virtio round-trips (register, release, unregister, query, tracing,
+ * non-blocking acquire).  If no RX response arrives within this window the
+ * vhost backend is presumed dead and -ETIMEDOUT is returned to the caller.
+ *
+ * Value: 10 000 ms (10 seconds).
+ *
+ * Rationale: healthy IPC round-trips complete in ~5–50 µs (observed from
+ * ShmStats acquiring/releasing times).  10 s is two orders of magnitude above
+ * any realistic latency spike and well below any user-visible "stuck" threshold,
+ * while being long enough to avoid false positives under the heaviest load
+ * (64-concurrent-client memtest scenario with 30 s acquire timeouts).
+ *
+ * For blocking DP avail_res_acquire calls (timeout_us > 0) a separate Tier 2
+ * timeout is computed as usecs_to_jiffies(timeout_us) + this constant, so the
+ * kernel watchdog always fires after the service-side timeout has already
+ * expired and returned EBUSY to the caller on a healthy system.
+ */
+#define COMPRESSCHED_FE_IPC_TIMEOUT_MS  10000UL
+
 /* Check and returns a valid index
  * if table full returns MAX_CLIENT
 */
@@ -179,6 +200,16 @@ static int add_client_table_entry_ex(unsigned int pid, unsigned int tid)
         idx = MAX_CLIENT;
         LOG_COMPRESSCHEDFE(LEVEL_ERR,
             " add_client_table_entry_ex: table full (pid=%u tid=%u)\n", pid, tid);
+        /* Dump all occupied slots to help diagnose cross-run leaks. */
+        for (idx = 0; idx < MAX_CLIENT; idx++) {
+            LOG_COMPRESSCHEDFE(LEVEL_ERR,
+                " add_client_table_entry_ex: slot[%d] handle=0x%x target_id=%u upid[0]=%u\n",
+                idx,
+                g_vdevcompressched->client_list[idx].handle,
+                g_vdevcompressched->client_list[idx].target_id,
+                g_vdevcompressched->client_list[idx].upid[0]);
+        }
+        idx = MAX_CLIENT;
     }
     spin_unlock(&g_vdevcompressched->vq_clientlock);
     return idx;
@@ -206,7 +237,7 @@ static void delete_client_table_entry_by_idx(int idx)
 
 static int find_client_table_entry(compressched_handle handle)
 {
-    int slot, idx;
+    int slot, idx, i;
     if (handle == 0)
         return MAX_CLIENT;
     slot = (int)((unsigned int)handle % (unsigned int)MAX_CLIENT);
@@ -215,6 +246,25 @@ static int find_client_table_entry(compressched_handle handle)
     /* Verify the stored slot still maps to this handle (no stale entry). */
     if (idx < MAX_CLIENT && g_vdevcompressched->client_list[idx].handle != handle)
         idx = MAX_CLIENT;
+    /*
+     * handle_ht is a single-slot open-address table: a later handle that
+     * hashes to the same slot overwrites the entry.  If the O(1) lookup
+     * missed, fall back to a linear scan so stale handle_ht state never
+     * causes a valid slot to be reported as not found.
+     */
+    if (idx >= MAX_CLIENT) {
+        for (i = 0; i < MAX_CLIENT; i++) {
+            if (g_vdevcompressched->client_list[i].handle == handle) {
+                idx = i;
+                /* Repair the hash table while we have the lock. */
+                g_vdevcompressched->handle_ht[slot] = i;
+                LOG_COMPRESSCHEDFE(LEVEL_INFO,
+                    " find_client_table_entry: handle %x recovered via scan (slot repaired)\n",
+                    handle);
+                break;
+            }
+        }
+    }
     spin_unlock(&g_vdevcompressched->vq_clientlock);
     return idx;
 }
@@ -266,20 +316,30 @@ static int compressched_lookup(compressched_handle handle, const char *op)
 }
 
 /*
- * compressched_send_wait - transmit txbuf, wait for PVM completion, return status.
+ * compressched_send_wait_ext - core send/wait helper for all synchronous
+ * GVM→PVM round-trips.
  *
- * Initialises the per-slot completion, fires the TX, blocks until the RX
- * callback fires, logs success/failure, and returns the negated PVM error code
- * (or 0 on success).
+ * @comp:         per-slot completion to reset and wait on
+ * @rxbuf:        per-slot RX buffer; return_val.err is cleared before TX and
+ *                read after the completion fires
+ * @kern_timeout: kernel watchdog in jiffies; pass
+ *                msecs_to_jiffies(COMPRESSCHED_FE_IPC_TIMEOUT_MS) for
+ *                control-path calls; add caller timeout for blocking acquires
+ *
+ * Returns 0 on success, negative errno on failure.
  */
-static int compressched_send_wait(struct virtio_compressched_txbuf *txbuf,
-                                  int idx, compressched_handle handle,
-                                  const char *op)
+static int compressched_send_wait_ext(struct virtio_compressched_txbuf *txbuf,
+                                      int idx, compressched_handle handle,
+                                      const char *op,
+                                      struct completion *comp,
+                                      struct virtio_compressched_rxbuf *rxbuf,
+                                      unsigned long kern_timeout)
 {
     int err;
+    long ret;
 
-    g_vdevcompressched->client_list[idx].rxbuf.return_val.err = 0;
-    init_completion(&g_vdevcompressched->client_list[idx].work);
+    rxbuf->return_val.err = 0;
+    init_completion(comp);
 
     err = virt_compressched_txbuf(txbuf);
     if (err != NO_ERROR) {
@@ -288,9 +348,20 @@ static int compressched_send_wait(struct virtio_compressched_txbuf *txbuf,
         return err;
     }
 
-    wait_for_completion(&g_vdevcompressched->client_list[idx].work);
+    ret = wait_for_completion_interruptible_timeout(comp, kern_timeout);
+    if (ret == 0) {
+        LOG_COMPRESSCHEDFE(LEVEL_ERR,
+            " %s timed out — vhost/service unresponsive handle %x\n",
+            op, handle);
+        return -ETIMEDOUT;
+    }
+    if (ret < 0) {
+        LOG_COMPRESSCHEDFE(LEVEL_ERR,
+            " %s interrupted handle %x ret=%ld\n", op, handle, ret);
+        return (int)ret;
+    }
 
-    err = (int)g_vdevcompressched->client_list[idx].rxbuf.return_val.err;
+    err = (int)rxbuf->return_val.err;
     if (err != 0)
         LOG_COMPRESSCHEDFE(LEVEL_ERR, " %s unsuccessful handle %x err=%d\n",
                            op, handle, err);
@@ -298,6 +369,25 @@ static int compressched_send_wait(struct virtio_compressched_txbuf *txbuf,
         LOG_COMPRESSCHEDFE(LEVEL_INFO, " %s completed handle=%x\n", op, handle);
 
     return err ? -err : 0;
+}
+
+/*
+ * compressched_send_wait - transmit txbuf, wait for PVM completion, return status.
+ *
+ * Thin wrapper around compressched_send_wait_ext using the per-slot work/rxbuf
+ * pair and the standard IPC watchdog timeout.  Acquire operations call
+ * compressched_send_wait_ext() directly with their dedicated completions
+ * (legacy_acq_work / acq_work) to avoid a race where a concurrent release
+ * reinitialises 'work' while an acquire is blocked on it.
+ */
+static int compressched_send_wait(struct virtio_compressched_txbuf *txbuf,
+                                  int idx, compressched_handle handle,
+                                  const char *op)
+{
+    return compressched_send_wait_ext(txbuf, idx, handle, op,
+                &g_vdevcompressched->client_list[idx].work,
+                &g_vdevcompressched->client_list[idx].rxbuf,
+                msecs_to_jiffies(COMPRESSCHED_FE_IPC_TIMEOUT_MS));
 }
 
 int compressched_register(compressched_handle* handle, unsigned int upid, unsigned int tid)
@@ -333,10 +423,14 @@ int compressched_acquire(compressched_handle handle, char* job_name, compressche
             sizeof(txbuf.send_data.acquire_nsp_share_data.job_name));
     txbuf.msg_id = idx;
 
+    /* The RX callback routes ACQUIRE replies to legacy_acq_work/rxbuf. */
     {
-        int ret = compressched_send_wait(&txbuf, idx, handle, "compressched_acquire");
+        int ret = compressched_send_wait_ext(&txbuf, idx, handle, "compressched_acquire",
+                      &g_vdevcompressched->client_list[idx].legacy_acq_work,
+                      &g_vdevcompressched->client_list[idx].legacy_acq_rxbuf,
+                      msecs_to_jiffies(COMPRESSCHED_FE_IPC_TIMEOUT_MS));
         if (ret == 0)
-            memcpy(response, &g_vdevcompressched->client_list[idx].rxbuf.acq_rsp,
+            memcpy(response, &g_vdevcompressched->client_list[idx].legacy_acq_rxbuf.acq_rsp,
                    sizeof(compressched_acquire_rsp_v2));
         return ret;
     }
@@ -347,6 +441,7 @@ int compressched_acquire_legacy(compressched_handle handle, compressched_acquire
 {
     struct virtio_compressched_txbuf txbuf = {};
     int idx;
+    int err;
 
     if (cmd == NULL) {
         LOG_COMPRESSCHEDFE(LEVEL_ERR, " compressched_acquire_legacy: invalid inputs\n");
@@ -365,13 +460,37 @@ int compressched_acquire_legacy(compressched_handle handle, compressched_acquire
     txbuf.send_data.acquire_data_lagacy.timeout_us  = cmd->timeout_us;
     txbuf.msg_id = idx;
 
+    /*
+     * Same race as compressched_acquire: use legacy_acq_work/legacy_acq_rxbuf.
+     *
+     * Tier-2 timeout: cmd->timeout_us is the PVM-side NSP wait deadline.
+     * The GVM watchdog must outlast it, otherwise the GVM fires -ETIMEDOUT
+     * while the PVM is still waiting, causing a stale complete() and an
+     * unreleased NSP token on the PVM.  Guard on > 0 because timeout_us is
+     * int64_t (unlike the uint64_t on the DP path); negative values are
+     * rejected by the PVM with EINVAL but we must not cast them to jiffies.
+     */
     {
-        int ret = compressched_send_wait(&txbuf, idx, handle, "compressched_acquire_legacy");
-        if (ret == 0)
-            memcpy(response, &g_vdevcompressched->client_list[idx].rxbuf.acq_rsp,
-                   sizeof(compressched_acquire_rsp_v2));
-        return ret;
+        unsigned long kern_timeout;
+
+        if (cmd->timeout_us > 0) {
+            kern_timeout = usecs_to_jiffies((unsigned long long)cmd->timeout_us)
+                           + msecs_to_jiffies(COMPRESSCHED_FE_IPC_TIMEOUT_MS);
+        } else {
+            kern_timeout = msecs_to_jiffies(COMPRESSCHED_FE_IPC_TIMEOUT_MS);
+        }
+
+        err = compressched_send_wait_ext(&txbuf, idx, handle, "compressched_acquire_legacy",
+                  &g_vdevcompressched->client_list[idx].legacy_acq_work,
+                  &g_vdevcompressched->client_list[idx].legacy_acq_rxbuf,
+                  kern_timeout);
     }
+    if (err != 0)
+        return err;
+
+    memcpy(response, &g_vdevcompressched->client_list[idx].legacy_acq_rxbuf.acq_rsp,
+           sizeof(compressched_acquire_rsp_v2));
+    return 0;
 }
 
 //#endif
@@ -465,6 +584,67 @@ int compressched_unregister(compressched_handle handle)
      * so the slot is available for future registrations.
      * Use the index-based delete to correctly handle register_ex handles
      * where multiple slots may share the same (pid, tid). */
+    delete_client_table_entry_by_idx(idx);
+    return ret;
+}
+
+/*
+ * compressched_unregister_by_scan - unregister by linear scan of client_list.
+ *
+ * Identical semantics to compressched_unregister() but locates the slot by
+ * scanning client_list[] for an entry whose .handle field matches, rather
+ * than going through handle_ht.
+ *
+ * This is needed in compressched_fe_release() for crash-child cleanup: by
+ * the time the parent process exits after a long test run, handle_ht slots
+ * for crash-child handles may have been overwritten by hash-colliding
+ * registrations from later operations.  The O(1) handle_ht lookup then
+ * returns MAX_CLIENT even though the client_list slot is still occupied,
+ * silently skipping the unregister and leaking both the GVM slot and the
+ * PVM session.  The linear scan (O(MAX_CLIENT) = O(16)) is immune to stale
+ * handle_ht state.
+ */
+int compressched_unregister_by_scan(compressched_handle handle)
+{
+    struct virtio_compressched_txbuf txbuf = {};
+    int idx = MAX_CLIENT;
+    int i;
+    int ret;
+
+    if (handle == 0) {
+        LOG_COMPRESSCHEDFE(LEVEL_ERR,
+            " compressched_unregister_by_scan: invalid handle\n");
+        return -EINVAL;
+    }
+    if (g_vdevcompressched == NULL) {
+        LOG_COMPRESSCHEDFE(LEVEL_ERR,
+            " compressched_unregister_by_scan: no device\n");
+        return -ENODEV;
+    }
+
+    spin_lock(&g_vdevcompressched->vq_clientlock);
+    for (i = 0; i < MAX_CLIENT; i++) {
+        if (g_vdevcompressched->client_list[i].handle == handle) {
+            idx = i;
+            break;
+        }
+    }
+    spin_unlock(&g_vdevcompressched->vq_clientlock);
+
+    if (idx >= MAX_CLIENT) {
+        LOG_COMPRESSCHEDFE(LEVEL_ERR,
+            " compressched_unregister_by_scan: handle %x not in client_list\n",
+            handle);
+        return -EINVAL;
+    }
+
+    txbuf.cmd = COMPRESSCHED_UNREGISTER_LIB;
+    txbuf.send_data.unregister_data.handle = handle;
+    txbuf.msg_id = idx;
+
+    ret = compressched_send_wait(&txbuf, idx, handle,
+                                 "compressched_unregister_by_scan");
+
     delete_client_table_entry_by_idx(idx);
     return ret;
 }
@@ -679,7 +859,24 @@ int compressched_register_v2(compressched_handle* handle, compressched_register_
       return err;
   }
     /*wait for rx callback */
-  wait_for_completion(&g_vdevcompressched->client_list[idx].work);
+  {
+      long r = wait_for_completion_interruptible_timeout(
+                   &g_vdevcompressched->client_list[idx].work,
+                   msecs_to_jiffies(COMPRESSCHED_FE_IPC_TIMEOUT_MS));
+      if (r == 0) {
+          LOG_COMPRESSCHEDFE(LEVEL_ERR,
+              " compressched_register timed out after %lu ms — vhost/service unresponsive\n",
+              COMPRESSCHED_FE_IPC_TIMEOUT_MS);
+          delete_client_table_entry(reg_msg->upid, reg_msg->target_id);
+          return -ETIMEDOUT;
+      }
+      if (r < 0) {
+          LOG_COMPRESSCHEDFE(LEVEL_ERR,
+              " compressched_register interrupted ret=%ld\n", r);
+          delete_client_table_entry(reg_msg->upid, reg_msg->target_id);
+          return (int)r;
+      }
+  }
 
   *handle = g_vdevcompressched->client_list[idx].rxbuf.return_val.handle;
 
@@ -697,7 +894,11 @@ int compressched_register_v2(compressched_handle* handle, compressched_register_
 
   {
     int _err = (int)g_vdevcompressched->client_list[idx].rxbuf.return_val.err;
-    return _err ? -_err : 0;
+    if (_err)
+        return -_err;
+    if (*handle == 0)
+        return -ENOSPC;
+    return 0;
   }
 }
 
@@ -709,23 +910,22 @@ int compressched_register_v2(compressched_handle* handle, compressched_register_
  * and returns the result in the RX buffer.
  *
  * @handle:    registered client handle (must be non-zero)
- * @cmd:       pointer to the DP command blob (compressched_dp_cmd_t)
- * @param:     optional override parameters; NULL means use the blob's own fields
- * @result:    output: filled with token, available_count, available_domain_id[]
- *             on success
+ * @param:     DP acquire parameters (priority, timeout_us, resource_count_mask,
+ *             requested_domain_id[]); has_param is set to 1 when param != NULL
+ * @result:    output: filled with token, available_count, available_domain_id[],
+ *             and granted_duration_us on success
  *
  * Returns 0 on success, negative errno on failure.
  */
 int compressched_avail_res_acquire(compressched_handle handle,
-				   const compressched_dp_cmd_t *cmd,
-				   const compressched_dp_param_t *param,
+				   const compressched_avail_res_param_t *param,
 				   compressched_dp_result_t *result)
 {
 	struct virtio_compressched_txbuf txbuf = {};
 	int idx;
 	int ret;
 
-	if (cmd == NULL || result == NULL) {
+	if (result == NULL) {
 		LOG_COMPRESSCHEDFE(LEVEL_ERR,
 			" compressched_avail_res_acquire: invalid args\n");
 		return -EINVAL;
@@ -738,10 +938,8 @@ int compressched_avail_res_acquire(compressched_handle handle,
 	txbuf.cmd    = COMPRESSCHED_AVAIL_RES_ACQUIRE_LIB;
 	txbuf.msg_id = idx;
 
-	/* Copy the blob into the TX payload */
-	txbuf.send_data.avail_res_acquire_data.cmd = *cmd;
+	txbuf.send_data.avail_res_acquire_data.handle = handle;
 
-	/* Copy the optional override param */
 	if (param != NULL) {
 		txbuf.send_data.avail_res_acquire_data.param     = *param;
 		txbuf.send_data.avail_res_acquire_data.has_param = 1;
@@ -749,14 +947,48 @@ int compressched_avail_res_acquire(compressched_handle handle,
 		txbuf.send_data.avail_res_acquire_data.has_param = 0;
 	}
 
-	ret = compressched_send_wait(&txbuf, idx, handle, "compressched_avail_res_acquire");
-	if (ret == 0) {
-		*result = g_vdevcompressched->client_list[idx].rxbuf.avail_res_result;
-		LOG_COMPRESSCHEDFE(LEVEL_INFO,
-			" compressched_avail_res_acquire token=0x%x count=%u\n",
-			result->token, result->available_count);
+	/*
+	 * Use acq_work / acq_rxbuf — dedicated to acquire responses.
+	 * The regular 'work' completion is shared with all other operations on
+	 * this slot (register, release, unregister).  A concurrent release from
+	 * a forked child (same handle → same idx) calls compressched_send_wait()
+	 * which invokes init_completion(&work) while we are blocked in
+	 * wait_for_completion(&work), detaching our waiter permanently.
+	 * The separate acq_work completion is only reset here so the child's
+	 * release cannot interfere with it.
+	 *
+	 * Tier 2 timeout: for blocking acquires (timeout_us > 0) the kernel
+	 * watchdog is set to the caller's requested wait plus
+	 * COMPRESSCHED_FE_IPC_TIMEOUT_MS of slack.  The service enforces
+	 * max_duration_us (5 min) and will return EBUSY before the watchdog
+	 * fires on a healthy system; the watchdog only triggers when the vhost
+	 * backend has died mid-wait.  For non-blocking calls (timeout_us == 0
+	 * or no param) fall back to the Tier 1 control-path constant.
+	 */
+	{
+		unsigned long kern_timeout;
+
+		if (param != NULL && param->timeout_us > 0) {
+			kern_timeout = usecs_to_jiffies((unsigned long long)param->timeout_us)
+			               + msecs_to_jiffies(COMPRESSCHED_FE_IPC_TIMEOUT_MS);
+		} else {
+			kern_timeout = msecs_to_jiffies(COMPRESSCHED_FE_IPC_TIMEOUT_MS);
+		}
+
+		ret = compressched_send_wait_ext(&txbuf, idx, handle,
+		          "compressched_avail_res_acquire",
+		          &g_vdevcompressched->client_list[idx].acq_work,
+		          &g_vdevcompressched->client_list[idx].acq_rxbuf,
+		          kern_timeout);
 	}
-	return ret;
+	if (ret != 0)
+		return ret;
+
+	*result = g_vdevcompressched->client_list[idx].acq_rxbuf.avail_res_result;
+	LOG_COMPRESSCHEDFE(LEVEL_INFO,
+		" compressched_avail_res_acquire token=0x%x count=%u\n",
+		result->token, result->available_count);
+	return 0;
 }
 
 /**
@@ -766,20 +998,17 @@ int compressched_avail_res_acquire(compressched_handle handle,
  * The PVM calls compressched_avail_res_release() from the DP minimal API.
  *
  * @handle:  registered client handle (must be non-zero)
- * @cmd:     pointer to the same DP command blob used for the matching acquire;
- *           the PVM reads only the embedded handle from it
  * @token:   reservation token from the prior acquire result
  *
  * Returns 0 on success, negative errno on failure.
  */
 int compressched_avail_res_release(compressched_handle handle,
-				   const compressched_dp_cmd_t *cmd,
 				   unsigned int token)
 {
 	struct virtio_compressched_txbuf txbuf = {};
 	int idx;
 
-	if (cmd == NULL || token == 0) {
+	if (token == 0) {
 		LOG_COMPRESSCHEDFE(LEVEL_ERR,
 			" compressched_avail_res_release: invalid args\n");
 		return -EINVAL;
@@ -791,8 +1020,8 @@ int compressched_avail_res_release(compressched_handle handle,
 
 	txbuf.cmd    = COMPRESSCHED_AVAIL_RES_RELEASE_LIB;
 	txbuf.msg_id = idx;
-	txbuf.send_data.avail_res_release_data.cmd   = *cmd;
-	txbuf.send_data.avail_res_release_data.token = token;
+	txbuf.send_data.avail_res_release_data.handle = handle;
+	txbuf.send_data.avail_res_release_data.token  = token;
 
 	return compressched_send_wait(&txbuf, idx, handle, "compressched_avail_res_release");
 }
@@ -843,7 +1072,24 @@ int compressched_register_ex(compressched_handle* handle, unsigned int pid, unsi
   }
 
   /* wait for rx callback */
-  wait_for_completion(&g_vdevcompressched->client_list[idx].work);
+  {
+      long r = wait_for_completion_interruptible_timeout(
+                   &g_vdevcompressched->client_list[idx].work,
+                   msecs_to_jiffies(COMPRESSCHED_FE_IPC_TIMEOUT_MS));
+      if (r == 0) {
+          LOG_COMPRESSCHEDFE(LEVEL_ERR,
+              " compressched_register_ex timed out after %lu ms — vhost/service unresponsive\n",
+              COMPRESSCHED_FE_IPC_TIMEOUT_MS);
+          delete_client_table_entry_by_idx(idx);
+          return -ETIMEDOUT;
+      }
+      if (r < 0) {
+          LOG_COMPRESSCHEDFE(LEVEL_ERR,
+              " compressched_register_ex interrupted ret=%ld\n", r);
+          delete_client_table_entry_by_idx(idx);
+          return (int)r;
+      }
+  }
 
   *handle = g_vdevcompressched->client_list[idx].rxbuf.return_val.handle;
 
@@ -861,6 +1107,14 @@ int compressched_register_ex(compressched_handle* handle, unsigned int pid, unsi
 
   {
     int _err = (int)g_vdevcompressched->client_list[idx].rxbuf.return_val.err;
-    return _err ? -_err : 0;
+    /* Return the PVM error if set; if PVM returned err=0 but handle=0 (PVM
+     * ENOSPC path) treat it as ENOSPC so callers never see EOK with a null
+     * handle.  A null handle would cause the caller to silently hold a
+     * zero-handle and later crash on any subsequent ioctl. */
+    if (_err)
+        return -_err;
+    if (*handle == 0)
+        return -ENOSPC;
+    return 0;
   }
 }

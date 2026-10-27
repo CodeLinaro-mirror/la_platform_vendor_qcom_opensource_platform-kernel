@@ -138,7 +138,23 @@ typedef struct {
 } compressched_queue_query; // add req query for handling multiple req. -RP
 
 /**
+ * Resource type classification returned by compressched_query().
+ * COMPRESSCHED_RESOURCE_TYPE_UNKNOWN is returned by older service builds that
+ * do not yet populate resource_type; callers must tolerate 0.
+ */
+typedef enum {
+    COMPRESSCHED_RESOURCE_TYPE_UNKNOWN = 0, /**< Field not set by service. */
+    COMPRESSCHED_RESOURCE_TYPE_NSP     = 1, /**< Neural Signal Processor. */
+    COMPRESSCHED_RESOURCE_TYPE_HPASS   = 2, /**< Hardware Pass-through. */
+} compressched_resource_type;
+
+/**
   * Payload for resource query
+  *
+  * Backward-compatibility note: the struct is extended by appending new fields
+  * after queue_query[].  Callers that zero-initialize before calling
+  * compressched_query() will read COMPRESSCHED_RESOURCE_TYPE_UNKNOWN (0) from
+  * resource_type when connected to an older service build.
   */
 typedef struct {
     int domain_id;
@@ -147,16 +163,31 @@ typedef struct {
     /**< Number of available queues. */
     compressched_queue_query queue_query[NUM_QUEUE_PRIORITY_MAX];
     /**< list of queue queries. */
+    compressched_resource_type resource_type;
+    /**< NSP or HPASS; COMPRESSCHED_RESOURCE_TYPE_UNKNOWN if not reported. */
+    uint32_t reserved[7];
+    /**< Reserved for future extension; callers must not interpret. */
 } compressched_resource_query;
 
 /**
   * Payload for platform query
+  *
+  * num_nsp_resources and num_hpass_resources partition resource_query[]:
+  *   [0 .. num_nsp_resources-1]                     -> NSP domains
+  *   [num_nsp_resources .. num_resources-1]          -> HPASS domains
+  * Only slots [0 .. num_resources-1] are populated; all others are zero.
   */
 typedef struct {
     uint32_t num_resources;
-    /**< Number of available resources. */
+    /**< Total number of valid resources (num_nsp_resources + num_hpass_resources). */
+    uint32_t num_nsp_resources;
+    /**< Number of NSP resources in resource_query[]. */
+    uint32_t num_hpass_resources;
+    /**< Number of HPASS resources in resource_query[]. */
+    uint32_t reserved;
+    /**< Reserved for future extension; must be zero. */
     compressched_resource_query resource_query[NUM_BASE_GROUP_RESOURCE_MAX];
-    /**< List of resource queries. */
+    /**< List of resource queries; only [0..num_resources-1] are valid. */
 } compressched_platform_query;
 
 
@@ -174,6 +205,7 @@ int compressched_release_v2(compressched_handle handle, compressched_token token
 int compressched_unregister_v2(compressched_handle handle);
 int compressched_release(compressched_handle handle, compressched_token token);
 int compressched_unregister(compressched_handle handle);
+int compressched_unregister_by_scan(compressched_handle handle);
 int compressched_unregister_batch(unsigned int upid);
 int compressched_register_v2(compressched_handle* handle, compressched_register_msg *reg_msg);
 int compressched_query(compressched_handle handle, compressched_platform_query *query);

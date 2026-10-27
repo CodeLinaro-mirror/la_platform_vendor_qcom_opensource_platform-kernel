@@ -214,7 +214,7 @@ struct compressched_ioctl_acquire_jobname_args {
 /* ------------------------------------------------------------------ */
 
 /* Maximum number of resources for platform query (= NUM_BASE_GROUP_RESOURCE_MAX) */
-#define COMPRESSCHED_FE_MAX_RESOURCES        4
+#define COMPRESSCHED_FE_MAX_RESOURCES        7
 /* Maximum number of queue priorities for query (= NUM_QUEUE_PRIORITY_MAX) */
 #define COMPRESSCHED_FE_MAX_QUEUE_PRIORITIES 4
 
@@ -244,28 +244,34 @@ struct compressched_ioctl_queue_query {
 
 /**
  * struct compressched_ioctl_resource_query - per-resource query info
- * @domain_id:   [out] logical id for NSP domain
- * @num_queues:  [out] number of available queues
- * @queue_query: [out] list of queue queries (one per priority level)
+ * @domain_id:     [out] logical id for NSP domain
+ * @num_queues:    [out] number of available queues
+ * @queue_query:   [out] list of queue queries (one per priority level)
+ * @resource_type: [out] 1=NSP, 2=HPASS, 0=unknown (older service)
+ * @reserved:      must be zero
  */
 struct compressched_ioctl_resource_query {
 	__s32 domain_id;
 	__u32 num_queues;
 	struct compressched_ioctl_queue_query
 		queue_query[COMPRESSCHED_FE_MAX_QUEUE_PRIORITIES];
+	__u32 resource_type;
+	__u32 reserved[7];
 };
 
 /**
  * struct compressched_ioctl_platform_query - platform-level query result
- * @num_resources:  [out] number of available resources
- * @pad0:           explicit padding - resource_query contains nested __u64
- *                  fields; pad ensures resource_query starts at an 8-byte
- *                  aligned offset (offset 8)
- * @resource_query: [out] list of resource queries
+ * @num_resources:     [out] total number of valid resources
+ * @num_nsp_resources: [out] number of NSP resources (occupy slots [0..num_nsp-1])
+ * @num_hpass_resources:[out] number of HPASS resources (follow NSP slots)
+ * @reserved:          must be zero; keeps resource_query 8-byte aligned
+ * @resource_query:    [out] list of resource queries (only [0..num_resources-1] valid)
  */
 struct compressched_ioctl_platform_query {
 	__u32 num_resources;
-	__u32 pad0;
+	__u32 num_nsp_resources;
+	__u32 num_hpass_resources;
+	__u32 reserved;
 	struct compressched_ioctl_resource_query
 		resource_query[COMPRESSCHED_FE_MAX_RESOURCES];
 };
@@ -319,8 +325,9 @@ struct compressched_ioctl_debug_cmd_args {
 	__u8  pad[3];
 };
 
-/* Maximum number of fault-filter entries (= COMPRESSCHED_FE_MAX_RESOURCES) */
-#define COMPRESSCHED_FE_MAX_FAULT_DOMAINS  COMPRESSCHED_FE_MAX_RESOURCES
+/* Maximum number of fault-filter entries — frozen at 4; decoupled from
+ * COMPRESSCHED_FE_MAX_RESOURCES so the subscribe_faults ioctl ABI is stable. */
+#define COMPRESSCHED_FE_MAX_FAULT_DOMAINS  4
 
 /**
  * struct compressched_ioctl_subscribe_faults_args - COMPRESSCHED_IOCTL_SUBSCRIBE_FAULTS

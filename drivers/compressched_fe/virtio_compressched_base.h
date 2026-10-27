@@ -38,7 +38,13 @@ static void log_compresschedfe(int level, const char *fmt, ...)
 log_compresschedfe(level, "compresschedfe: pid %.8x: %s: %s(%d) "format, \
 current->pid, prix[0x3 & (level)], __func__, __LINE__, ## args)
 
-#define MAX_RX_BUF_SIZE 1024
+/*
+ * Must be >= sizeof(struct virtio_compressched_rxbuf) (currently 1408 bytes,
+ * driven by the DP avail_res_result payload). Sized with headroom for future
+ * struct growth. The backing per-buffer allocation (DEF_BUFF_SIZE, via
+ * get_order()) is already large enough to cover this.
+ */
+#define MAX_RX_BUF_SIZE 2048
 #define MAX_CLIENT 16
 #define DEF_BUFF_SIZE MAX_CLIENT*1024
 #define NO_ERROR 0 
@@ -120,7 +126,7 @@ typedef struct {
 } compressched_fault_notify_rx;
 
 /* ====================================================================
- * DP (Dynamic Partition) wire-format types
+ * DP (Dynamic Partition) wire-format types  — Phase 2
  *
  * These types define the GVM↔PVM virtio wire format for the
  * COMPRESSCHED_AVAIL_RES_ACQUIRE_LIB and COMPRESSCHED_AVAIL_RES_RELEASE_LIB
@@ -131,87 +137,90 @@ typedef struct {
  *   - compressched_avail_res_result_t    (PVM TX / GVM RX)
  * ==================================================================== */
 
-/*
- * compressched_dp_cmd_t
- *
- * Flat kernel representation of compressched_acquire_available_resource_cmd
- * (compressched_client.h, 248 bytes).
- *
- * The base struct has an IMPLICIT 4-byte alignment gap between
- * resource_count (offset 20) and duration_us (offset 24).  That gap is
- * made EXPLICIT here as pad0 so the layout is unambiguous on all
- * architectures.
- *
- * sizeof(compressched_dp_cmd_t) MUST equal 248.
- */
-typedef struct {
-	unsigned int  handle;                  /* offset   0 */
-	int           priority;                /* offset   4 */
-	int           select_mode;             /* offset   8 */
-	int           strict_mode;             /* offset  12 */
-	unsigned int  resource_count;          /* offset  16 */
-	unsigned int  pad0;  /* explicit pad — mirrors implicit gap at offset 20 */
-	long long     duration_us;             /* offset  24 */
-	long long     timeout_us;              /* offset  32 */
-	char          job_name[64];            /* offset  40 */
-	int           requested_domain_id[4];  /* offset 104 */
-	unsigned char reserved[128];           /* offset 120 */
-} compressched_dp_cmd_t;                   /* total: 248 */
+#define NUM_NSP_DP_GROUP_RESOURCE_MAX  64U
+#define COMPRESSCHED_RESERVED_BYTES_DP 128U
 
 /*
- * compressched_dp_param_t
+ * compressched_avail_res_param_t
  *
- * Flat kernel representation of compressched_avail_res_param_t
- * (compressched_client_dp_min.h, 156 bytes).
+ * Kernel wire representation of compressched_avail_res_param_t
+ * (compressched_client_dp_min.h).
  *
- * sizeof(compressched_dp_param_t) MUST equal 156.
+ * Layout:
+ *   offset   0: priority              (int,   4 bytes)
+ *   offset   4: pad0                  (4 bytes, makes timeout_us 8-byte aligned)
+ *   offset   8: timeout_us            (long long, 8 bytes)
+ *   offset  16: requested_domain_id[] (u32 × 64 = 256 bytes)
+ *   offset 272: resource_count_mask   (unsigned long long, 8 bytes)
+ *   offset 280: reserved[128]
+ *   total: 408 bytes
  */
 typedef struct {
-	int           family;                  /* offset  0 */
-	int           selection;               /* offset  4 */
-	unsigned int  resource_count;          /* offset  8 */
-	int           requested_domain_id[4];  /* offset 12 */
-	unsigned char reserved[128];           /* offset 28 */
-} compressched_dp_param_t;                 /* total: 156 */
+	int                priority;                               /* offset   0 */
+	unsigned int       pad0;                                   /* offset   4 */
+	long long          timeout_us;                             /* offset   8 */
+	unsigned int       requested_domain_id[NUM_NSP_DP_GROUP_RESOURCE_MAX]; /* offset  16 */
+	unsigned long long resource_count_mask;                    /* offset 272 */
+	unsigned char      reserved[COMPRESSCHED_RESERVED_BYTES_DP]; /* offset 280 */
+} compressched_avail_res_param_t;                              /* total: 408 */
 
 /*
  * compressched_dp_result_t
  *
- * Flat kernel representation of compressched_avail_res_result_t
- * (compressched_client_dp_min.h, 152 bytes).
+ * Kernel wire representation of compressched_avail_res_result_t
+ * (compressched_client_dp_min.h).
  *
- * sizeof(compressched_dp_result_t) MUST equal 152.
+ * Layout:
+ *   offset   0: token                 (u32, 4 bytes)
+ *   offset   4: available_count       (u32, 4 bytes)
+ *   offset   8: available_domain_id[] (u32 × 64 = 256 bytes)
+ *   offset 264: granted_duration_us   (unsigned long long, 8 bytes)
+ *   offset 272: reserved[128]
+ *   total: 400 bytes
  */
 typedef struct {
-	unsigned int  token;                   /* offset  0 */
-	unsigned int  available_count;         /* offset  4 */
-	int           available_domain_id[4];  /* offset  8 */
-	unsigned char reserved[128];           /* offset 24 */
-} compressched_dp_result_t;                /* total: 152 */
+	unsigned int       token;                                  /* offset   0 */
+	unsigned int       available_count;                        /* offset   4 */
+	unsigned int       available_domain_id[NUM_NSP_DP_GROUP_RESOURCE_MAX]; /* offset   8 */
+	unsigned long long granted_duration_us;                    /* offset 264 */
+	unsigned char      reserved[COMPRESSCHED_RESERVED_BYTES_DP]; /* offset 272 */
+} compressched_dp_result_t;                                    /* total: 400 */
 
 /*
  * compressched_avail_res_acquire_tx  (GVM → PVM)
  *
  * Layout MUST match compressched_avail_res_acquire_rx in
  * vhu_compressched_msg.h (PVM side).
+ *
+ *   offset   0: handle    (u32, 4 bytes)
+ *   offset   4: pad0      (4 bytes, makes param 8-byte aligned)
+ *   offset   8: param     (408 bytes)
+ *   offset 416: has_param (1 byte)
+ *   offset 417: pad[3]    (3 bytes)
+ *   total: 420 bytes
  */
 typedef struct {
-	compressched_dp_cmd_t   cmd;       /* the blob (248 bytes) */
-	compressched_dp_param_t param;     /* optional override (156 bytes) */
-	unsigned char           has_param; /* 1 = param valid, 0 = NULL */
-	unsigned char           pad[3];
-} compressched_avail_res_acquire_tx;   /* total: 408 bytes */
+	unsigned int                  handle;    /* offset   0 */
+	unsigned int                  pad0;      /* offset   4 */
+	compressched_avail_res_param_t param;    /* offset   8, 408 bytes */
+	unsigned char                 has_param; /* offset 416 */
+	unsigned char                 pad[3];    /* offset 417 */
+} compressched_avail_res_acquire_tx;         /* total: 420 bytes */
 
 /*
  * compressched_avail_res_release_tx  (GVM → PVM)
  *
  * Layout MUST match compressched_avail_res_release_rx in
  * vhu_compressched_msg.h (PVM side).
+ *
+ *   offset 0: handle (u32, 4 bytes)
+ *   offset 4: token  (u32, 4 bytes)
+ *   total: 8 bytes
  */
 typedef struct {
-	compressched_dp_cmd_t cmd;   /* blob (handle extraction only, 248 bytes) */
-	unsigned int          token; /* token from prior acquire */
-} compressched_avail_res_release_tx;   /* total: 252 bytes */
+	unsigned int handle; /* offset 0 */
+	unsigned int token;  /* offset 4 */
+} compressched_avail_res_release_tx;         /* total: 8 bytes */
 
 /* ---- TX command data union --------------------------------------- */
 
@@ -259,6 +268,29 @@ struct compressched_client_table {
     compressched_handle handle;
     struct completion work;
     struct virtio_compressched_rxbuf rxbuf;
+    /*
+     * Separate completion and RX buffer for DP avail-resource acquire
+     * (COMPRESSCHED_AVAIL_RES_ACQUIRE_LIB).  A blocking DP acquire waits
+     * on acq_work; a concurrent DP release uses 'work' above.  Without
+     * this split the release's compressched_send_wait() calls
+     * init_completion(&work) while the DP acquire is blocked in
+     * wait_for_completion(&work), detaching its waiter permanently.
+     */
+    struct completion acq_work;
+    struct virtio_compressched_rxbuf acq_rxbuf;
+    /*
+     * Separate completion and RX buffer for legacy acquire commands
+     * (COMPRESSCHED_ACQUIRE_LIB / COMPRESSCHED_ACQUIRE).
+     * Scenario 19: main thread issues a blocking legacy acquire while a
+     * helper thread concurrently calls release on the same handle (same
+     * slot idx).  The helper's compressched_send_wait() calls
+     * init_completion(&work) which reinitializes the wait-queue head and
+     * detaches the main thread's waiter, causing a permanent hang.
+     * Routing legacy-acquire responses to legacy_acq_work/legacy_acq_rxbuf
+     * isolates them from the release path which still uses work/rxbuf.
+     */
+    struct completion legacy_acq_work;
+    struct virtio_compressched_rxbuf legacy_acq_rxbuf;
 };
 /* device private data (one per device) */
 struct virtio_compressched_dev {
@@ -294,9 +326,7 @@ int virt_compressched_txbuf(struct virtio_compressched_txbuf *send_buf);
 
 /* DP minimal API — acquire/release available resource (GVM → PVM). */
 int compressched_avail_res_acquire(compressched_handle handle,
-				   const compressched_dp_cmd_t *cmd,
-				   const compressched_dp_param_t *param,
+				   const compressched_avail_res_param_t *param,
 				   compressched_dp_result_t *result);
 int compressched_avail_res_release(compressched_handle handle,
-				   const compressched_dp_cmd_t *cmd,
 				   unsigned int token);
