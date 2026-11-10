@@ -394,7 +394,130 @@ int fastrpc_convert_legacy_id_to_logical_id(u32 legacy_id,
 }
 
 /*
+ * Mapping from the label prefix of a glink edge to the type of DSP behind
+ * that edge.
+ *
+ * The glink edge node of every DSP carries a label of the form
+ * "<prefix><instance>", for example "cdsp", "cdsp1" or "adsp2". The prefix
+ * identifies the type of the DSP and the optional numeric suffix is the
+ * instance id of that DSP. This table is the only piece of platform
+ * knowledge needed to derive the domain info of an edge when the optional
+ * "qcom,fastrpc" child node is not present in DT.
+ *
+ * Note that the prefix is the legacy name of the DSP and is unrelated to the
+ * name of its type: the edge labelled "adsp" is an HPASS DSP on Auto targets.
+ */
+static const struct {
+	const char *prefix;
+	enum fastrpc_dsp_type type;
+} fastrpc_edge_label_map[] = {
+	{ "cdsp", FASTRPC_NSP },
+	{ "adsp", FASTRPC_HPASS },
+};
+
+/*
+ * Derive the type and the instance id of a DSP from the label of its
+ * glink edge.
+ *
+ * @param edge_label  Label of the glink edge node, e.g. "cdsp1".
+ * @param type        Pointer to the DSP type to be populated.
+ * @param instance_id Pointer to the DSP instance id to be populated.
+ *
+ * @return 0 on success, negative error code on failure.
+ *
+ * Error codes:
+ *   -EINVAL: label does not start with any known prefix, or the instance id
+ *            it carries is malformed
+ */
+static int fastrpc_parse_edge_label(const char *edge_label, u32 *type,
+				u32 *instance_id)
+{
+	const char *suffix = NULL;
+	int i, err;
+
+	for (i = 0; i < ARRAY_SIZE(fastrpc_edge_label_map); i++) {
+		size_t len = strlen(fastrpc_edge_label_map[i].prefix);
+
+		if (!strncmp(edge_label, fastrpc_edge_label_map[i].prefix, len)) {
+			*type = fastrpc_edge_label_map[i].type;
+			suffix = edge_label + len;
+			break;
+		}
+	}
+
+	if (!suffix)
+		return -EINVAL;
+
+	/* An empty suffix, as in "cdsp" or "adsp", stands for instance id 0 */
+	if (*suffix == '\0') {
+		*instance_id = 0;
+		return 0;
+	}
+
+	err = kstrtou32(suffix, 10, instance_id);
+	if (err < 0)
+		return -EINVAL;
+
+	return 0;
+}
+
+/*
+ * Populate fastrpc_domain from the label of the glink edge node.
+ *
+ * Used when the glink edge does not have a "qcom,fastrpc" child node to
+ * describe the DSP behind it. The type and the instance id are derived from
+ * the label of the edge, and the name of the type is taken from the type
+ * itself instead of from DT, which yields the very same domain name as the
+ * child node would have.
+ *
+ * @param rdev   Device structure to extract info from.
+ * @param domain Pointer to fastrpc_domain pointer to be populated.
+ *
+ * @return 0 on success, negative error code on failure.
+ */
+static int fastrpc_populate_domain_from_edge(struct device *rdev,
+				struct fastrpc_domain **domain)
+{
+	struct device_node *enode = rdev->parent->of_node;
+	const char *edge_label = NULL;
+	u32 type = 0, instance_id = 0;
+	int err = 0;
+
+	err = of_property_read_string(enode, "label", &edge_label);
+	if (err < 0) {
+		RPC_ERR("Error %d: neither qcom,fastrpc child node nor label of glink edge found in DT\n",
+				err);
+		return err;
+	}
+
+	err = fastrpc_parse_edge_label(edge_label, &type, &instance_id);
+	if (err < 0) {
+		RPC_ERR("Error %d: cannot derive DSP info from label %s of glink edge\n",
+				err, edge_label);
+		return err;
+	}
+
+	RPC_INFO("derived DSP type %u (%s), instance id %u from label %s of glink edge\n",
+			type, fastrpc_dsp_type_labels[type],
+			instance_id, edge_label);
+
+	/* Add the info to the domain table */
+	err = fastrpc_add_domain_to_table(domain, type,
+					fastrpc_dsp_type_labels[type], instance_id);
+	if (err < 0)
+		RPC_ERR("Error %d: failed to add domain %s to table (type %u, instance id %u)",
+				err, fastrpc_dsp_type_labels[type],
+				type, instance_id);
+
+	return err;
+}
+
+/*
  * Populate fastrpc_domain from device tree node.
+ *
+ * The DSP behind a glink edge is described by the optional "qcom,fastrpc"
+ * child node of that edge. When the child node is absent, the same info is
+ * derived from the label of the edge itself.
  *
  * @param rdev   Device structure to extract info from.
  * @param domain Pointer to fastrpc_domain pointer to be populated.
@@ -411,17 +534,14 @@ int fastrpc_populate_domain_from_dt(struct device *rdev,
 	struct device_node *fnode = NULL;
 
 	fnode = of_get_child_by_name(rdev->parent->of_node, "qcom,fastrpc");
-	if (!fnode) {
-		pr_err("Child node not found\n");
-		return -ENODEV;
-	}
+	if (!fnode)
+		return fastrpc_populate_domain_from_edge(rdev, domain);
 
 	/* Retrieve the label of DSP from DT */
 	err = of_property_read_string(fnode, "label", &label);
 	if (err < 0) {
-		dev_err(rdev, "Error %d: %s: FastRPC DSP label not specified in DT\n",
-			err, __func__);
-		return err;
+		RPC_ERR("Error %d: FastRPC DSP label not specified in DT\n", err);
+		goto bail;
 	}
 	/* Validate the label retrieved from DT */
 	for (int i = 1; i < FASTRPC_MAX_DSP_TYPE; i++) {
@@ -437,9 +557,9 @@ int fastrpc_populate_domain_from_dt(struct device *rdev,
 	 */
 	if (!valid_label) {
 		err = -EINVAL;
-		dev_err(rdev, "Error %d: %s: DSP label %s specified in DT is invalid\n",
-				err, __func__, label);
-		return err;
+		RPC_ERR("Error %d: DSP label %s specified in DT is invalid\n",
+				err, label);
+		goto bail;
 	}
 
 	/*
@@ -450,32 +570,37 @@ int fastrpc_populate_domain_from_dt(struct device *rdev,
 	 */
 	err = of_property_read_u32(fnode, "dsp-type", &type);
 	if (err < 0) {
-		dev_err(rdev, "Error %d: %s: dsp-type not specified for %s",
-				err, __func__, label);
-		return -EINVAL;
+		RPC_ERR("Error %d: dsp-type not specified for %s", err, label);
+		err = -EINVAL;
+		goto bail;
 	} else if (type >= FASTRPC_MAX_DSP_TYPE || type == 0) {
 		err = -EINVAL;
-		dev_err(rdev, "Error %d: %s: DSP type %u specified in DT is invalid\n",
-				err, __func__, type);
-		return err;
+		RPC_ERR("Error %d: DSP type %u specified in DT is invalid\n",
+				err, type);
+		goto bail;
 	}
 
 
 	/* Retrieve the instance id of the DSP, fail the call if not specified */
 	err = of_property_read_u32(fnode, "instance-id", &instance_id);
 	if (err < 0) {
-		dev_info(rdev, "Error %d: %s: instance-id not specified for %s\n",
-				err, __func__, label);
-		return -EINVAL;
+		RPC_ERR("Error %d: instance-id not specified for %s\n",
+				err, label);
+		err = -EINVAL;
+		goto bail;
 	}
+
+	RPC_INFO("read DSP type %u (%s), instance id %u from qcom,fastrpc node\n",
+			type, label, instance_id);
 
 	/* Add the info to the domain table */
 	err = fastrpc_add_domain_to_table(domain, type, label, instance_id);
-	if (err < 0) {
-		dev_err(rdev, "Error %d: %s: failed to add domain %s to table (type %u, instance id %u)",
-				err, __func__, label, type, instance_id);
-		return err;
-	}
+	if (err < 0)
+		RPC_ERR("Error %d: failed to add domain %s to table (type %u, instance id %u)",
+				err, label, type, instance_id);
+bail:
+	of_node_put(fnode);
+
 	return err;
 }
 
